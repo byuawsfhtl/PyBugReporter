@@ -6,15 +6,25 @@ import threading
 from functools import wraps
 from PyBugReporter.src.DiscordBot import DiscordBot
 
-from python_graphql_client import GraphqlClient
+import aiohttp
 
 BUG_LABEL_NAME: str = "bug"
 AUTO_LABEL_NAME: str = "auto generated"
 BUG_LABEL_COLOR: str = "d73a4a"
 AUTO_LABEL_COLOR: str = "ededed"
 
+GITHUB_GRAPHQL_URL: str = "https://api.github.com/graphql"
+REQUEST_TIMEOUT_SECONDS: int = 30
+MAX_ATTEMPTS: int = 3
+RETRY_BACKOFF_SECONDS: int = 2
+
 class NotCreatedError(Exception):
     """Raised when someone tries to report a bug to a repo that has not been set up as a reporting destination through setVars.
+    """
+    pass
+
+class GithubApiError(Exception):
+    """Raised when the GitHub GraphQL API returns errors in its response.
     """
     pass
 
@@ -62,6 +72,9 @@ class BugHandler:
 class BugReporter:
     """Sends errors to their corresponding repos.
 
+    Reporting never raises: if GitHub or Discord can't be reached, the failure is printed and the caller continues,
+    so a failed report can't hide the original error.
+
     Attributes:
         handlers (dict): the created BugHandlers to use to send reports
         extraInfo (bool): whether or not extra information is being passed in
@@ -73,7 +86,7 @@ class BugReporter:
 
     def __init__(self, repoName: str, extraInfo: bool, **kwargs) -> None:
         """Initializes the BugReporter class as a decorator.
-        
+
         Args:
             extraInfo (bool): whether to include extra information in the bug report
             **kwargs: extra info for the bug report
@@ -105,7 +118,7 @@ class BugReporter:
             async def wrapper_async(*args, **kwargs) -> None:
                 """Wrapper function that catches exceptions and sends a bug report to the github repository.
                 Works for async functions.
-                
+
                 Args:
                     *args: the arguments for the function
                     **kwargs: the keyword arguments for the function
@@ -114,14 +127,14 @@ class BugReporter:
                 try:
                     return await func(*args, **kwargs)
                 except Exception as e:
-                    await self._handleError_async(e, repoName, *args, **kwargs)
+                    await self._handleError_async(e, repoName, args, kwargs)
             return wrapper_async
         else:
             @wraps(func)
             def wrapper(*args, **kwargs) -> None:
                 """Wrapper function that catches exceptions and sends a bug report to the github repository.
                 Works for synchronous functions.
-                
+
                 Args:
                     *args: the arguments for the function
                     **kwargs: the keyword arguments for the function
@@ -130,14 +143,17 @@ class BugReporter:
                 try:
                     return func(*args, **kwargs)
                 except Exception as e:
-                    self._handleError(e, repoName, *args, **kwargs)
+                    self._handleError(e, repoName, args, kwargs)
             return wrapper
 
-    def _handleError(self, e: Exception, repoName: str, *args, **kwargs) -> None:
+    def _handleError(self, e: Exception, repoName: str, args: tuple, kwargs: dict) -> None:
         """Handles error by creating a bug report.
 
         Args:
             e (Exception): the exception that was raised
+            repoName (str): the name of the repo to report to
+            args (tuple): the arguments the decorated function was called with
+            kwargs (dict): the keyword arguments the decorated function was called with
 
         Raises:
             e: the exception that was raised
@@ -151,12 +167,15 @@ class BugReporter:
         print(title)
         print(description)
         raise e
-    
-    async def _handleError_async(self, e: Exception, repoName: str, *args, **kwargs) -> None:
+
+    async def _handleError_async(self, e: Exception, repoName: str, args: tuple, kwargs: dict) -> None:
         """Handles error by creating a bug report asynchronously.
 
         Args:
             e (Exception): the exception that was raised
+            repoName (str): the name of the repo to report to
+            args (tuple): the arguments the decorated function was called with
+            kwargs (dict): the keyword arguments the decorated function was called with
 
         Raises:
             e: the exception that was raised
@@ -172,15 +191,18 @@ class BugReporter:
         raise e
 
 
-    def _prepare_bug_report(self, e: Exception, repoName: str, *args, **kwargs) -> tuple[str,str,str]:
+    def _prepare_bug_report(self, e: Exception, repoName: str, args: tuple, kwargs: dict) -> tuple[str,str,str]:
         """Prepares all information needed to send the bug report.
 
         Args:
             e (Exception): the exception that was raised
+            repoName (str): the name of the repo to report to
+            args (tuple): the arguments the decorated function was called with
+            kwargs (dict): the keyword arguments the decorated function was called with
 
         Returns:
             tuple[str,str,str]: The title, description, and short description of the error for the report.
-        
+
         """
         excType = type(e).__name__
         tb = traceback.extract_tb(sys.exc_info()[2])
@@ -212,100 +234,207 @@ class BugReporter:
         return title,description,shortDescription
 
     def _sendBugReport(self, repoName: str, errorTitle: str, errorMessage: str, shortErrorMessage: str) -> None:
-        """Sends a bug report to the Github repository.
+        """Sends a bug report to the Github repository. Never raises.
 
         Args:
             errorTitle (str): the title of the error
             errorMessage (str): the error message
-        """ 
-        threading.Thread(target=asyncio.run, args=(self._sendBugReport_async(repoName, errorTitle, errorMessage, shortErrorMessage),)).start()
-   
+        """
+        try:
+            threading.Thread(target=asyncio.run, args=(self._sendBugReport_async(repoName, errorTitle, errorMessage, shortErrorMessage),)).start()
+        except Exception:
+            print(f'\nFailed to send bug report "{errorTitle}":', file=sys.stderr)
+            traceback.print_exc()
+
     async def _sendBugReport_async(self, repoName: str, errorTitle: str, errorMessage: str, shortErrorMessage: str) -> None:
-        """Sends a bug report to the Github repository asynchronously.
-        
+        """Sends a bug report to the Github repository asynchronously. Never raises.
+
         Args:
             errorTitle (str): the title of the error
             errorMessage (str): the error message
         """
-        client = GraphqlClient(endpoint="https://api.github.com/graphql")
-        headers = {"Authorization": f"Bearer {self.handlers[repoName].githubKey}"}
+        await self._safeSubmitReport_async(self.handlers[repoName], errorTitle, errorMessage, shortErrorMessage, addToProject=True)
 
-        # query variables
-        repoId = await self._getRepoId_async(self.handlers[repoName])
-        bugLabel = await self._get_or_create_label_id_async(self.handlers[repoName], repoId, BUG_LABEL_NAME, BUG_LABEL_COLOR)
-        autoLabel = await self._get_or_create_label_id_async(self.handlers[repoName], repoId, AUTO_LABEL_NAME, AUTO_LABEL_COLOR)
-        
-        # Create new issue
-        createIssue = """
-            mutation createIssue($input: CreateIssueInput!) {
-                createIssue(input: $input) {
-                    issue {
-                        id
-                        title                
-                        body
-                        repository {
-                            name
-                        }
-                        labels(first: 10) {
-                            nodes {
-                            name
-                            }
-                        }
-                    }
-                }
-            }
+    @classmethod
+    def manualBugReport(cls, repoName: str, errorTitle: str, errorMessage: str) -> None:
+        """Manually sends a bug report to the Github repository.
+
+        Args:
+            repoName (str): the name of the repo to report to
+            errorTitle (str): the title of the error
+            errorMessage (str): the error message
         """
+        asyncio.run(cls.manualBugReportAsync(repoName,errorTitle,errorMessage))
 
-        variables = {
-            "input": {
-                "repositoryId": repoId,
-                "title": errorTitle,
-                "body": errorMessage,
-                "labelIds": [bugLabel, autoLabel]
-            }
-        }
+    @classmethod
+    async def manualBugReportAsync(cls, repoName: str, errorTitle: str, errorMessage: str) -> None:
+        """Manually sends a bug report to the Github repository.
 
-        issueExists = await self._checkIfIssueExists_async(self.handlers[repoName], errorTitle)
+        Only raises if the repo was never set up; failures talking to GitHub or Discord are printed instead.
 
-        # Send to Discord if applicable
-        if self.handlers[repoName].useDiscord:
-            discordBot = DiscordBot(self.handlers[repoName].botToken, self.handlers[repoName].channelId)
-            await discordBot.send_message(shortErrorMessage, issueExists, errorTitle)
+        Args:
+            repoName (str): the name of the repo to report to
+            errorTitle (str): the title of the error
+            errorMessage (str): the error message
+        """
+        if repoName not in cls.handlers:
+            raise NotCreatedError(f"{repoName} has not been associated with a reporter")
+        handler = cls.handlers[repoName]
+        if handler.test == True:
+            print('This is a test run and no bug report will be sent.')
+            return
 
-        if (not issueExists):
-            result = await client.execute_async(query=createIssue, variables=variables, headers=headers)
-            print('\nThis error has been reported to the Tree Growth team.\n')
+        discordMessage = f"## {repoName}: {errorTitle}\n{errorMessage}"
+        await cls._safeSubmitReport_async(handler, errorTitle, errorMessage, discordMessage, addToProject=False)
 
-            issueId = result['data']['createIssue']['issue']['id']  # Extract the issue ID
+    @classmethod
+    async def _safeSubmitReport_async(cls, handler: BugHandler, errorTitle: str, errorMessage: str, discordMessage: str, addToProject: bool) -> None:
+        """Submits a bug report, printing any failure instead of raising it.
 
-            # Mutation to add issue to a project
-            addToProject = """
-                mutation addToProject($projectId: ID!, $contentId: ID!) {
-                    addProjectV2ItemById(input: {projectId: $projectId, contentId: $contentId}) {
-                        item {
+        Args:
+            handler (BugHandler): the object of reporting details
+            errorTitle (str): the title of the error
+            errorMessage (str): the error message
+            discordMessage (str): the message to send to Discord
+            addToProject (bool): whether to add the new issue to the Tree Growth project
+        """
+        try:
+            await cls._submitReport_async(handler, errorTitle, errorMessage, discordMessage, addToProject)
+        except Exception:
+            print(f'\nFailed to send bug report "{errorTitle}" to {handler.orgName}/{handler.repoName}:', file=sys.stderr)
+            traceback.print_exc()
+
+    @classmethod
+    async def _submitReport_async(cls, handler: BugHandler, errorTitle: str, errorMessage: str, discordMessage: str, addToProject: bool) -> None:
+        """Creates the issue (unless it already exists) and sends the Discord message.
+
+        Args:
+            handler (BugHandler): the object of reporting details
+            errorTitle (str): the title of the error
+            errorMessage (str): the error message
+            discordMessage (str): the message to send to Discord
+            addToProject (bool): whether to add the new issue to the Tree Growth project
+        """
+        timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            # query variables
+            repoId = await cls._getRepoId_async(session, handler)
+            bugLabel = await cls._get_or_create_label_id_async(session, handler, repoId, BUG_LABEL_NAME, BUG_LABEL_COLOR)
+            autoLabel = await cls._get_or_create_label_id_async(session, handler, repoId, AUTO_LABEL_NAME, AUTO_LABEL_COLOR)
+
+            issueExists = await cls._checkIfIssueExists_async(session, handler, errorTitle)
+
+            # Send to Discord if applicable
+            if handler.useDiscord:
+                discordBot = DiscordBot(handler.botToken, handler.channelId)
+                await discordBot.send_message(discordMessage, issueExists, errorTitle)
+
+            if issueExists:
+                print('\nOur team is already aware of this issue.\n')
+                return
+
+            # Create new issue
+            createIssue = """
+                mutation createIssue($input: CreateIssueInput!) {
+                    createIssue(input: $input) {
+                        issue {
                             id
                         }
                     }
                 }
             """
-            
-            # Replace with your actual project ID
-            projectId = await self.getProjectId_async(repoName, "Tree Growth Projects")
 
             variables = {
-                "projectId": projectId,
-                "contentId": issueId
+                "input": {
+                    "repositoryId": repoId,
+                    "title": errorTitle,
+                    "body": errorMessage,
+                    "labelIds": [bugLabel, autoLabel]
+                }
             }
-            
-            # Execute the mutation to add the issue to the project
-            await client.execute_async(query=addToProject, variables=variables, headers=headers)
-        else:
-            print('\nOur team is already aware of this issue.\n')
 
-    async def getProjectId_async(self, repoName: str, projectName: str) -> str:
-        client = GraphqlClient(endpoint="https://api.github.com/graphql")
-        headers = {"Authorization": f"Bearer {self.handlers[repoName].githubKey}"}
+            result = await cls._executeQuery_async(session, handler, createIssue, variables)
+            print('\nThis error has been reported to the Tree Growth team.\n')
 
+            if addToProject:
+                issueId = result['data']['createIssue']['issue']['id']
+                await cls._addIssueToProject_async(session, handler, issueId, "Tree Growth Projects")
+
+    @staticmethod
+    async def _executeQuery_async(session: aiohttp.ClientSession, handler: BugHandler, query: str, variables: dict) -> dict:
+        """Sends a GraphQL request to GitHub, retrying connection errors, timeouts, and 5xx/429 responses.
+
+        Args:
+            session (aiohttp.ClientSession): the session to send the request with
+            handler (BugHandler): the object of reporting details
+            query (str): the GraphQL query or mutation
+            variables (dict): the variables for the query
+
+        Returns:
+            dict: the JSON response
+
+        Raises:
+            GithubApiError: if the response contains GraphQL errors
+        """
+        headers = {"Authorization": f"Bearer {handler.githubKey}"}
+        requestBody = {"query": query, "variables": variables}
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                async with session.post(GITHUB_GRAPHQL_URL, json=requestBody, headers=headers) as response:
+                    if response.status < 500 and response.status != 429:
+                        response.raise_for_status()
+                        result = await response.json()
+                        if result.get("errors"):
+                            raise GithubApiError(result["errors"])
+                        return result
+                    error = aiohttp.ClientResponseError(response.request_info, response.history, status=response.status, message=response.reason)
+            except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as e:
+                error = e
+
+            if attempt == MAX_ATTEMPTS:
+                raise error
+            await asyncio.sleep(RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1))
+
+    @classmethod
+    async def _addIssueToProject_async(cls, session: aiohttp.ClientSession, handler: BugHandler, issueId: str, projectName: str) -> None:
+        """Adds an issue to one of the repository's projects.
+
+        Args:
+            session (aiohttp.ClientSession): the session to send requests with
+            handler (BugHandler): the object of reporting details
+            issueId (str): the ID of the issue to add
+            projectName (str): the title of the project
+        """
+        addToProject = """
+            mutation addToProject($projectId: ID!, $contentId: ID!) {
+                addProjectV2ItemById(input: {projectId: $projectId, contentId: $contentId}) {
+                    item {
+                        id
+                    }
+                }
+            }
+        """
+
+        projectId = await cls._getProjectId_async(session, handler, projectName)
+        variables = {
+            "projectId": projectId,
+            "contentId": issueId
+        }
+        await cls._executeQuery_async(session, handler, addToProject, variables)
+
+    @classmethod
+    async def _getProjectId_async(cls, session: aiohttp.ClientSession, handler: BugHandler, projectName: str) -> str:
+        """Gets the ID of one of the repository's projects.
+
+        Args:
+            session (aiohttp.ClientSession): the session to send requests with
+            handler (BugHandler): the object of reporting details
+            projectName (str): the title of the project
+
+        Returns:
+            str: the project ID
+        """
         # Define the GraphQL query to list projects for the repository
         query = """
             query getProjectId($owner: String!, $repo: String!) {
@@ -319,14 +448,13 @@ class BugReporter:
                 }
             }
         """
-        
+
         variables = {
-            "owner": self.handlers[repoName].orgName,
-            "repo": repoName
+            "owner": handler.orgName,
+            "repo": handler.repoName
         }
 
-        # Execute the query
-        response = await client.execute_async(query=query, variables=variables, headers=headers)
+        response = await cls._executeQuery_async(session, handler, query, variables)
         projects = response["data"]["repository"]["projectsV2"]["nodes"]
 
         # Find the project with the matching name and return its ID
@@ -334,34 +462,31 @@ class BugReporter:
             if project["title"] == projectName:
                 return project["id"]
 
-        raise ValueError(f"Project '{projectName}' not found in repository '{repoName}'.")
+        raise ValueError(f"Project '{projectName}' not found in repository '{handler.repoName}'.")
 
-    async def _checkIfIssueExists_async(self, handler: BugHandler, errorTitle: str) -> bool:
-        """Checks if an issue already exists in the repository.
+    @classmethod
+    async def _checkIfIssueExists_async(cls, session: aiohttp.ClientSession, handler: BugHandler, errorTitle: str) -> bool:
+        """Checks if an open auto generated issue with the same title already exists in the repository.
 
         Args:
+            session (aiohttp.ClientSession): the session to send requests with
             handler (BugHandler): the object of reporting details
             errorTitle (str): the title of the error
 
         Returns:
             bool: True if the issue exists, False if it does not
         """
-        client = GraphqlClient(endpoint="https://api.github.com/graphql")
-        headers = {"Authorization": f"Bearer {handler.githubKey}"}
-
-        # query variables
-        autoLabel = AUTO_LABEL_NAME
-
-        # Query to return all issues with auto gen label
+        # Query to return all open issues with auto gen label, one page at a time
         findIssue = """
-            query findIssue ($login: String = "", $name: String = "", $labels: [String!] = "") {
-                organization(login: $login) {
-                    repository(name: $name) {
-                        issues(labels: $labels, first: 10, states: [OPEN]) {
-                            nodes {
-                                title,
-                                state
-                            }
+            query findIssue($owner: String!, $name: String!, $labels: [String!], $after: String) {
+                repository(owner: $owner, name: $name) {
+                    issues(labels: $labels, first: 100, after: $after, states: [OPEN]) {
+                        nodes {
+                            title
+                        }
+                        pageInfo {
+                            hasNextPage
+                            endCursor
                         }
                     }
                 }
@@ -369,39 +494,33 @@ class BugReporter:
         """
 
         variables = {
-            "login": handler.orgName,
+            "owner": handler.orgName,
             "name": handler.repoName,
-            "labels": autoLabel,
+            "labels": [AUTO_LABEL_NAME],
+            "after": None,
         }
 
-        result = await client.execute_async(query=findIssue, variables=variables, headers=headers)
-        nodes = result['data']['organization']['repository']['issues']['nodes']
+        while True:
+            result = await cls._executeQuery_async(session, handler, findIssue, variables)
+            issues = result['data']['repository']['issues']
 
-        index = 0
-        issueExists = False
+            if any(node['title'] == errorTitle for node in issues['nodes']):
+                return True
+            if not issues['pageInfo']['hasNextPage']:
+                return False
+            variables["after"] = issues['pageInfo']['endCursor']
 
-        while (len(nodes) > index) :
-            title = nodes[index]['title']
-            if (errorTitle == title) :
-                issueExists = True
-                break
-            else:
-                index += 1
-
-        return issueExists
-
-    async def _getRepoId_async(self, handler: BugHandler) -> str:
+    @classmethod
+    async def _getRepoId_async(cls, session: aiohttp.ClientSession, handler: BugHandler) -> str:
         """Gets the repository ID.
 
         Args:
+            session (aiohttp.ClientSession): the session to send requests with
             handler (BugHandler): the object of reporting details
 
         Returns:
             str: the repository ID
         """
-        client = GraphqlClient(endpoint="https://api.github.com/graphql")
-        headers = {"Authorization": f"Bearer {handler.githubKey}"}
-
         # query variables
         getID = """
             query getID($owner: String!, $name: String!) {
@@ -416,14 +535,15 @@ class BugReporter:
             "name": handler.repoName
         }
 
-        repoID = await client.execute_async(query=getID, variables=variables, headers=headers)
+        repoID = await cls._executeQuery_async(session, handler, getID, variables)
         return repoID['data']['repository']['id']
 
     @classmethod
-    async def _get_or_create_label_id_async(cls, handler: BugHandler, repo_id: str, label_name: str, color: str = "ededed") -> str:
+    async def _get_or_create_label_id_async(cls, session: aiohttp.ClientSession, handler: BugHandler, repo_id: str, label_name: str, color: str = "ededed") -> str:
         """Gets a label ID from the repository, creating it if it does not exist.
 
         Args:
+            session (aiohttp.ClientSession): the session to send requests with
             handler (BugHandler): the object of reporting details
             repo_id (str): the repository ID
             label_name (str): the name of the label
@@ -432,9 +552,6 @@ class BugReporter:
         Returns:
             str: the label ID
         """
-        client = GraphqlClient(endpoint="https://api.github.com/graphql")
-        headers = {"Authorization": f"Bearer {handler.githubKey}"}
-
         getLabelQuery = """
             query getLabel($owner: String!, $name: String!, $labelName: String!) {
                 repository(owner: $owner, name: $name) {
@@ -451,7 +568,7 @@ class BugReporter:
             "labelName": label_name
         }
 
-        result = await client.execute_async(query=getLabelQuery, variables=variables, headers=headers)
+        result = await cls._executeQuery_async(session, handler, getLabelQuery, variables)
         labelData = result.get("data", {}).get("repository", {}).get("label")
         if labelData and labelData.get("id"):
             return labelData["id"]
@@ -474,81 +591,5 @@ class BugReporter:
             }
         }
 
-        createResult = await client.execute_async(query=createLabelMutation, variables=createVariables, headers=headers)
+        createResult = await cls._executeQuery_async(session, handler, createLabelMutation, createVariables)
         return createResult["data"]["createLabel"]["label"]["id"]
-
-    @classmethod
-    def manualBugReport(cls, repoName: str, errorTitle: str, errorMessage: str) -> None:
-        """Manually sends a bug report to the Github repository.
-
-        Args:
-            repoName (str): the name of the repo to report to
-            errorTitle (str): the title of the error
-            errorMessage (str): the error message
-        """
-        asyncio.run(cls.manualBugReportAsync(repoName,errorTitle,errorMessage))
-
-    @classmethod
-    async def manualBugReportAsync(cls, repoName: str, errorTitle: str, errorMessage: str) -> None:
-        """Manually sends a bug report to the Github repository.
-
-        Args:
-            repoName (str): the name of the repo to report to
-            errorTitle (str): the title of the error
-            errorMessage (str): the error message
-        """
-        if repoName not in cls.handlers:
-            raise NotCreatedError(f"{repoName} has not been associated with a reporter")
-        handler = cls.handlers[repoName]
-        if handler.test == True:
-            print('This is a test run and no bug report will be sent.')
-            return
-        client = GraphqlClient(endpoint="https://api.github.com/graphql")
-        headers = {"Authorization": f"Bearer {handler.githubKey}"}
-
-        # query variables
-        repoId = await cls._getRepoId_async(cls, handler)
-        bugLabel = await cls._get_or_create_label_id_async(handler, repoId, BUG_LABEL_NAME, BUG_LABEL_COLOR)
-        autoLabel = await cls._get_or_create_label_id_async(handler, repoId, AUTO_LABEL_NAME, AUTO_LABEL_COLOR)
-        
-        # Create new issue
-        createIssue = """
-            mutation createIssue($input: CreateIssueInput!) {
-                createIssue(input: $input) {
-                    issue {
-                        title                
-                        body
-                        repository {
-                            name
-                        }
-                        labels(first: 10) {
-                            nodes {
-                            name
-                            }
-                        }
-                    }
-                }
-            }
-        """
-
-        variables = {
-            "input": {
-                "repositoryId": repoId,
-                "title": errorTitle,
-                "body": errorMessage,
-                "labelIds": [bugLabel, autoLabel]
-            }
-        }
-
-        issueExists = await cls._checkIfIssueExists_async(cls, handler, errorTitle)
-
-        # Send to Discord if applicable
-        if cls.handlers[repoName].useDiscord:
-            discordBot = DiscordBot(cls.handlers[repoName].botToken, cls.handlers[repoName].channelId)
-            await discordBot.send_message(f"## {repoName}: {errorTitle}\n{errorMessage}", issueExists, errorTitle)
-
-        if (issueExists == False):
-            result = await client.execute_async(query=createIssue, variables=variables, headers=headers)
-            print('\nThis error has been reported to the Tree Growth team.\n')
-        else:
-            print('\nOur team is already aware of this issue.\n')
